@@ -1,0 +1,277 @@
+--- /mnt/user-data/uploads/xiaozhi_bridge__9_.py	2026-11-28 23:12:42.052778000 +0000
++++ xiaozhi_bridge.py	2026-11-28 23:15:28.139941566 +0000
+@@ -619,6 +619,10 @@
+ #   live = Live가 만든 목소리를 그대로 기기로 보낸다
+ LIVE_OUT_PIPE = XZ_MODE != "live"
+ LIVE_TEXT = _env("XIAOZHI_LIVE_TEXT", "0") == "1"                 # [실험] 1 = pipe 출력일 때 Live에게 소리 없이 글자(TEXT)만 받는다 (쓰지도 않는 Live 목소리를 만드는 속도에 글자가 묶이지 않게). 모델이 TEXT를 지원하지 않아 연결이 2번 실패하면 자동으로 예전(AUDIO+받아쓰기) 방식으로 돌아간다
++LAZY_LIVE = _env("XIAOZHI_LAZY_LIVE", "1") != "0"           # [XIAOZHI_LAZY_LIVE] 1 = 지연 연결: 대기 중에는 Gemini Live/한국어 받아쓰기 세션을 열지 않는다. 호출어(detect)/터치(listen start)/M5Stick/서버가 시킨 말이 있을 때만 연결하고, 대화가 끝나 LIVE_IDLE_CLOSE_S 지나면 다시 닫는다. 0 = 예전처럼 기기가 연결된 동안 항상 연결
++LIVE_IDLE_CLOSE_S = max(5.0, float(_env("XIAOZHI_LIVE_IDLE_CLOSE_S", "30") or 30))   # [XIAOZHI_LIVE_IDLE_CLOSE_S] 대화가 끝난(대기로 간) 뒤 이만큼(초) 지나면 Live/받아쓰기 세션을 닫는다. 작게 하면 비용이 줄고, 크게 하면 곧바로 다시 말을 걸 때 연결 대기가 없다
++AUDIO_MAX_AGE_S = 15.0 if LAZY_LIVE else 8.0                # 연결 중에 쌓인 소리를 이 시간(초)까지는 연결 뒤에 보낸다 (지연 연결은 연결 시간만큼 넉넉하게)
++LIVE_RESUME_MAX_S = 3600.0                                  # 이보다 오래 닫혀 있었으면 Live 세션 재개 핸들(2시간 유효)을 버리고 새 세션으로 연다
+ STT_ON = _env("XIAOZHI_STT", "1") != "0"                  # 한국어 전용 받아쓰기(별도 전사 모델)를 같이 돌린다. 0이면 Live가 해 주는 받아쓰기만 쓴다
+ LIVE_IN_STT = _env("XIAOZHI_LIVE_IN_STT", "0") == "1"      # [XIAOZHI_LIVE_IN_STT] 1 = Live 내장 입력 받아쓰기도 켠다(예전 방식, 받아쓰기 2번). 기본 0 = pipe 출력 + 한국어 받아쓰기가 살아 있을 때는 Live 내장 받아쓰기를 끈다. live 출력 모드/한국어 받아쓰기 꺼짐·죽음일 때는 자동으로 켜진다
+ STT_MODEL_DEFAULT = "models/gemini-3.5-transcribe-live"   # 서버(/api/live/setup)가 모델을 알려 주면 그걸 쓴다
+@@ -923,6 +927,13 @@
+         self.txt_off_until = 0.0
+         self.meta_pending = 0.0                 # 서버가 글자로 시킨 말(say_text)을 보낸 시각 (0이면 없음)
+         self.after_turn = None                  # say_text의 대답이 끝나면(True) 또는 끊기면(False) 부를 함수
++        self.want = not LAZY_LIVE               # 지금 Live/받아쓰기 세션이 필요한가 (지연 연결이면 깨워질 때까지 False)
++        self._wake_ev = None                    # _run에서 만든다 (asyncio.Event)
++        self.last_use = time.monotonic()        # 마지막으로 필요했던 때 (대기 후 닫기 기준)
++        self.slept_at = 0.0
++        self._idle_close = False                # 대기 중이라 우리가 Live 세션을 닫았다 (오류로 세지 않는다)
++        self._stt_idle_close = False
++        self.cur_stt = None
+         threading.Thread(target=self._run, daemon=True, name="xz-live").start()
+         threading.Thread(target=self._out_worker, daemon=True, name="xz-live-out").start()
+ 
+@@ -930,6 +941,8 @@
+     def feed(self, pcm: bytes):
+         if self.dead or self.in_q is None or not pcm:
+             return
++        if LAZY_LIVE and not self.want:      # 대기 중: 깨우는 신호(ensure_active) 없이 들어온 소리는 버린다 (주변 소리가 연결을 열지 않게)
++            return
+         pcm = _apply_gain(pcm, LIVE_GAIN)      # 연결 전/재연결 중에 들어온 소리도 쌓아 뒀다가 연결되면 보낸다 (8초 넘은 것은 버림)
+         now = time.monotonic()
+         self.loop.call_soon_threadsafe(self._feed_conv, pcm, now)
+@@ -1079,6 +1092,7 @@
+         on_done(ok): 말이 끝나면 True, 사용자가 끊었으면 False. 대화 기록에는 남기지 않는다."""
+         if self.dead or self.in_q is None:
+             return False
++        self.ensure_active("서버가 시킨 말")
+         self.loop.call_soon_threadsafe(self._say_text, prompt, on_done)
+         return True
+ 
+@@ -1118,6 +1132,72 @@
+             except queue.Empty:
+                 break
+ 
++    # ---------- 지연 연결 (대기 중에는 Live/받아쓰기 세션을 열지 않는다) ----------
++    def ensure_active(self, why=""):
++        """호출어/터치/M5Stick/서버가 시킨 말처럼 Live가 필요해졌다: 세션을 연다 (이미 열려 있으면 시각만 갱신). 어느 스레드에서든 부를 수 있다."""
++        if not LAZY_LIVE or self.dead:
++            return
++        self.last_use = time.monotonic()
++        if self.want:
++            return
++        if self.handle is not None and self.slept_at and self.last_use - self.slept_at > LIVE_RESUME_MAX_S:
++            self.handle = None                  # 너무 오래 닫혀 있었다: 재개 핸들은 만료됐을 수 있어 새 세션으로 연다
++        self.want = True
++        log.info("[xiaozhi] Live/받아쓰기 연결을 엽니다 (%s)", why or "호출")
++        ev = self._wake_ev
++        if ev is not None:
++            self.loop.call_soon_threadsafe(ev.set)
++
++    def sleep_if_idle(self, now):
++        """Session._idle_loop가 1초마다 부른다: 대화가 끝난 지 LIVE_IDLE_CLOSE_S 지났으면 세션을 닫는다."""
++        if not LAZY_LIVE or not self.want or self.dead:
++            return
++        s = self.s
++        busy = (s.in_convo or s.busy or s.stick_done is not None or self.turn is not None or self.gen_active
++                or self.after_turn is not None or s._hearing()
++                or (self.meta_pending and now - self.meta_pending < 30.0))
++        if busy:
++            self.last_use = now                 # 대화 중이던 마지막 순간 = 대기 시작 시각
++            return
++        if now - max(self.last_use, s.turn_progress) < LIVE_IDLE_CLOSE_S:
++            return
++        self._go_sleep()
++
++    def _go_sleep(self):
++        log.info("[xiaozhi] 대기 상태가 %.0f초 이어져 Live/받아쓰기 연결을 닫습니다 (다음 호출어/터치 때 다시 연결)", LIVE_IDLE_CLOSE_S)
++        self.want = False
++        self.slept_at = time.monotonic()
++        self._idle_close = True
++        self._stt_idle_close = True
++        for sess in (self.cur_session, self.cur_stt):
++            if sess is not None:
++                try:
++                    self.asyncio.run_coroutine_threadsafe(sess.close(), self.loop)
++                except Exception:
++                    log.exception("[xiaozhi] 대기 전환 중 연결 닫기 실패")
++        self.loop.call_soon_threadsafe(self._drain_queues)
++
++    def _drain_queues(self):
++        for q in (self.in_q, self.stt_q):
++            if q is None:
++                continue
++            while True:
++                try:
++                    q.get_nowait()
++                except Exception:
++                    break
++        self.pending_ends = []
++
++    async def _wait_want(self):
++        """지연 연결: 깨워질 때까지 여기서 기다린다 (연결도 재연결도 하지 않는다)."""
++        if not LAZY_LIVE:
++            return
++        while not self.want and not self.s.closed:
++            self._wake_ev.clear()
++            if self.want:
++                break
++            await self._wake_ev.wait()
++
+     def close(self):
+         self.out_q.put(None)
+         try:
+@@ -1131,6 +1211,7 @@
+         self.asyncio.set_event_loop(self.loop)
+         self.in_q = self.asyncio.Queue(maxsize=400)
+         self.stt_q = self.asyncio.Queue(maxsize=400)
++        self._wake_ev = self.asyncio.Event()
+         self.main_task = self.loop.create_task(self._main())
+         if not self.stt_dead:
+             self.stt_task = self.loop.create_task(self._stt_main())
+@@ -1153,6 +1234,9 @@
+     async def _main(self):
+         backoff = 1.0
+         while not self.s.closed:
++            await self._wait_want()
++            if self.s.closed:
++                return
+             try:
+                 await self._connect_once()
+                 backoff = 1.0
+@@ -1164,6 +1248,10 @@
+                     self.connected = False
+                     log.info("[xiaozhi] Live 연결을 직접 닫았음 - 바로 다시 연결합니다")
+                     continue
++                if self._idle_close:                # 대기 상태라서 우리가 닫은 것: 정상, 다음 호출 때까지 연결하지 않는다
++                    self._idle_close = False
++                    self.connected = False
++                    continue
+                 if "inactivity" in str(e):          # 한동안 말이 없어서 Live가 세션을 닫은 것: 정상, 바로 다시 연결
+                     log.info("[xiaozhi] Live가 조용한 연결을 닫음 - 다시 연결합니다")
+                     self.connected = False
+@@ -1253,6 +1341,7 @@
+         self.want_reconnect = False
+         async with _live_client().aio.live.connect(model=model, config=cfg) as session:
+             self.connected = True
++            self._idle_close = False
+             self.ever_ready = True
+             self.fails = 0
+             log.info("[xiaozhi] Gemini Live 연결됨 model=%s voice=%s 도구=%s %s (%.1fs)", model, self.setup.get("voice"),
+@@ -1296,17 +1385,24 @@
+     # ---------- 한국어 전용 받아쓰기 (별도 전사 모델, 같은 소리를 나란히 보낸다) ----------
+     async def _stt_main(self):
+         backoff = 1.0
+-        for _ in range(50):                       # Live 설정(모델 이름)이 오길 잠깐 기다린다
+-            if self.setup is not None:
+-                break
+-            await self.asyncio.sleep(0.2)
+         while not self.s.closed and not self.stt_dead:
++            await self._wait_want()
++            if self.s.closed:
++                return
++            for _ in range(50):                   # Live 설정(모델 이름)이 오길 잠깐 기다린다
++                if self.setup is not None:
++                    break
++                await self.asyncio.sleep(0.2)
+             try:
+                 await self._stt_connect_once()
+                 backoff = 1.0
+             except self.asyncio.CancelledError:
+                 return
+             except Exception as e:
++                if self._stt_idle_close:          # 대기 상태라서 우리가 닫은 것: 정상, 다음 호출 때까지 연결하지 않는다
++                    self._stt_idle_close = False
++                    self.stt_connected = False
++                    continue
+                 up = getattr(self, "_stt_up_at", 0.0)
+                 if up and time.monotonic() - up >= 5.0:      # 한동안 잘 붙어 있다가 끊겼다(보통 조용한 연결을 Google이 1008로 닫음): 바로 다시 붙는다
+                     backoff, self._stt_up_at = 0.3, 0.0
+@@ -1346,11 +1442,13 @@
+         async with _stt_client().aio.live.connect(model=model, config=cfg) as session:
+             self.stt_ever, self.stt_fails = True, 0
+             self.stt_connected = True
++            self._stt_idle_close = False
++            self.cur_stt = session
+             self._stt_up_at = time.monotonic()
+             log.info("[xiaozhi] 한국어 받아쓰기 연결됨 model=%s lang=%s (%.1fs)", model, lang, time.monotonic() - t0)
+             sender = self.loop.create_task(self._stt_sender(session))
+             try:
+-                while not self.s.closed:
++                while not self.s.closed and not self._stt_idle_close:
+                     got = False
+                     async for msg in session.receive():
+                         got = True
+@@ -1363,6 +1461,7 @@
+                         await self.asyncio.sleep(0.05)
+             finally:
+                 self.stt_connected = False
++                self.cur_stt = None
+                 sender.cancel()
+ 
+     async def _stt_sender(self, session):
+@@ -1370,7 +1469,7 @@
+         while True:
+             kind, data, ts = await self.stt_q.get()
+             if kind == "audio":
+-                if time.monotonic() - ts > 8.0:
++                if time.monotonic() - ts > AUDIO_MAX_AGE_S:
+                     continue
+                 await session.send_realtime_input(audio=T.Blob(data=data, mime_type="audio/pcm;rate=16000"))
+             elif kind == "end":
+@@ -1383,7 +1482,7 @@
+             while True:
+                 kind, data, ts = await self.in_q.get()
+                 if kind == "audio":
+-                    if time.monotonic() - ts > 8.0:
++                    if time.monotonic() - ts > AUDIO_MAX_AGE_S:
+                         continue
+                     await session.send_realtime_input(audio=T.Blob(data=data, mime_type="audio/pcm;rate=16000"))
+                     sent += len(data)
+@@ -1410,7 +1509,7 @@
+     async def _receiver(self, session):
+         from google.genai import types as T
+         loop = self.asyncio.get_running_loop()
+-        while not self.s.closed:
++        while not self.s.closed and not self._idle_close:
+             got = False
+             async for msg in session.receive():      # 한 턴이 끝나면 이 반복이 끝나서, 바깥 while로 계속 받는다
+                 got = True
+@@ -1886,6 +1985,8 @@
+                     self.abort()
+                 self.touch()
+                 self.in_convo = True
++                if self.live:
++                    self.live.ensure_active("기기 listen start")
+                 self.mode = str(obj.get("mode") or "auto")
+                 if self.live:
+                     self.gate = LiveGate(manual=(self.mode == "manual"))
+@@ -1911,6 +2012,8 @@
+                 log.info("[xiaozhi] 기기 대화 시작 신호 %r", obj.get("text"))
+                 self.last_active = time.monotonic()
+                 self.in_convo = True
++                if self.live:
++                    self.live.ensure_active("호출어/터치(detect)")
+                 self._begin_conversation()
+         elif t == "abort":
+             if self.busy:
+@@ -2074,6 +2177,7 @@
+         self.turn_src = SRC_STICK
+         log.info("[xiaozhi][출처=%s] M5Stick에서 받은 말 %.1f초를 Live로 보냄 -> 스택챈 스피커로 출력 예정", SRC_STICK, len(pcm) / 32000.0)
+         need_wake = not self.in_convo
++        self.live.ensure_active("M5Stick 말")
+         self.touch()
+         self.in_convo = True
+         self._begin_conversation()
+@@ -2284,6 +2388,8 @@
+                     pass
+             if self.live is not None and not self.busy:
+                 self.live.check_stuck(now)
++            if self.live is not None:
++                self.live.sleep_if_idle(now)
+             if self.busy and now - self.turn_progress > TURN_MAX_S:
+                 # 대답이 멈춰 버린 경우(예: 서버가 응답을 안 줌): 계속 '처리 중'으로 두면 이후 모든 말을 무시하게 된다
+                 log.warning("[xiaozhi] 대답이 %ds 넘게 진전이 없어 이번 턴을 취소하고 다시 듣습니다", TURN_MAX_S)
+@@ -2365,6 +2471,8 @@
+     def on_audio(self, data: bytes):
+         if self.dec is None or self.busy or (self.live is None and self.ep is None):
+             return
++        if LAZY_LIVE and self.live is not None and not self.live.want:      # 대기 중: Live/받아쓰기가 닫혀 있으니 소리를 처리하지 않는다 (listen start/호출어가 와야 연결한다)
++            return
+         if time.monotonic() < self._mute_until:     # 대기 동작 중 모터 소리
+             return
+         if self._stick_mute:                         # M5Stick 버튼을 누르는 동안: 스택챈은 듣지 않는다
