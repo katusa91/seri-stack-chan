@@ -16,3 +16,4 @@ webrtcvad-wheels>=2.0.14
 numpy
 onnxruntime
 kaldi-native-fbank
+ffmpeg
